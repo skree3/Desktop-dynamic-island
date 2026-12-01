@@ -63,3 +63,13 @@
 Rust (Tauri 2) и React. `npm install`, затем `npm run tauri dev`. Релиз собирается на GitHub по тегу `vX.Y.Z`, список изменений берётся из `.github/release-notes.md`.
 
 Подробнее: [устройство](docs/ARCHITECTURE.md), [что поддерживается в Windows и Linux](docs/INTEGRATIONS.md), [плагины](docs/PLUGIN_API.md).
+
+
+## Вопросы и обратная связь
+
+Если у вас возникли вопросы или предложения, вы можете создать обращение в разделе **Issues** или связаться со мной напрямую:
+
+* **Telegram:** [@disscracthion](https://t.me/disscracthion)
+* **Discord:** [rushan1229](https://discord.com/users/1067374308151787530)
+
+Постараюсь ответить как можно быстрее.
