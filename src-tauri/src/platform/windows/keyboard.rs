@@ -1,35 +1,33 @@
 //! Раскладка клавиатуры и Caps Lock.
 //! Раскладка берётся у потока активного окна (у каждого окна она своя), а
-//! переключение отправляется туда же сообщением WM_INPUTLANGCHANGEREQUEST —
-//! так же поступает сама Windows по Alt+Shift. Если активен сам остров,
-//! используется последнее «чужое» окно.
+//! переключение отправляется окну с клавиатурным фокусом в foreground-потоке.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, GetKeyboardLayout, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_CAPITAL,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, IsWindow, PostMessageW, WM_INPUTLANGCHANGEREQUEST};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsWindow, PostMessageW, GUITHREADINFO, WM_INPUTLANGCHANGEREQUEST};
 
 use crate::core::error::{AppError, AppResult};
 
-static LAST_OTHER: AtomicIsize = AtomicIsize::new(0);
-
-/// Активное окно другой программы (не острова и не настроек).
+/// Поток настоящего фокусного поля ввода. При активном острове фокус может
+/// оставаться у приложения за ним, поэтому используем foreground input thread.
 fn target_window() -> Option<HWND> {
     unsafe {
         let fg = GetForegroundWindow();
-        if !fg.is_invalid() {
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(fg, Some(&mut pid));
-            if pid != std::process::id() {
-                LAST_OTHER.store(fg.0 as isize, Ordering::Relaxed);
-                return Some(fg);
-            }
+        if fg.is_invalid() {
+            return None;
         }
-        let last = HWND(LAST_OTHER.load(Ordering::Relaxed) as _);
-        (!last.is_invalid() && IsWindow(Some(last)).as_bool()).then_some(last)
+        let mut pid = 0u32;
+        let tid = GetWindowThreadProcessId(fg, Some(&mut pid));
+        if tid == 0 || pid == std::process::id() {
+            return None;
+        }
+        let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        let _ = GetGUIThreadInfo(tid, &mut info);
+        let focus = if !info.hwndFocus.is_invalid() { info.hwndFocus } else { fg };
+        (IsWindow(Some(focus)).as_bool()).then_some(focus)
     }
 }
 
@@ -62,7 +60,7 @@ pub fn caps() -> bool {
 /// Следующая раскладка в активном окне.
 pub fn next_layout() -> AppResult<()> {
     let hwnd = target_window().ok_or_else(|| AppError::unsupported("нет активного окна для смены раскладки"))?;
-    // lParam = HKL_NEXT (1): следующая раскладка из списка пользователя.
+    // Пусть Windows и целевое приложение применят HKL_NEXT по своим правилам.
     unsafe { PostMessageW(Some(hwnd), WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(1)) }.map_err(|e| AppError::system(e.message()))?;
     Ok(())
 }

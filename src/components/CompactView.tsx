@@ -117,7 +117,8 @@ function CallCompact({ activity }: { activity: Activity }) {
       <button
         type="button"
         className={`call-btn ${muted ? "muted" : ""}`}
-        title={muted ? "Включить микрофон" : "Выключить микрофон"}
+        title={`${muted ? "Включить" : "Выключить"} системный микрофон${activity.title === "Discord" ? " · mute внутри Discord этим не управляется" : ""}`}
+        aria-label={`${muted ? "Включить" : "Выключить"} системный микрофон`}
         onClick={(e) => {
           e.stopPropagation();
           ipc.micToggle().catch(() => {});

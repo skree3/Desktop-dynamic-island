@@ -654,7 +654,33 @@ fn set_memory_low(app: &AppHandle, low: bool) {
         });
         if low {
             unsafe {
-                let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(windows::Win32::System::Threading::GetCurrentProcess());
+                // WebView2 — отдельные дочерние процессы. Освобождаем их
+                // рабочие наборы, а не только небольшой процесс-хозяин Tauri.
+                use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate};
+                let mut sys = sysinfo::System::new();
+                sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+                let parent = std::process::id();
+                let mut descendants = vec![Pid::from_u32(parent)];
+                let mut children = Vec::new();
+                while let Some(ancestor) = descendants.pop() {
+                    for child in sys.processes().values().filter(|p| p.parent() == Some(ancestor)) {
+                        if !children.contains(&child.pid().as_u32()) {
+                            children.push(child.pid().as_u32());
+                            descendants.push(child.pid());
+                        }
+                    }
+                }
+                for pid in children {
+                    let handle = windows::Win32::System::Threading::OpenProcess(
+                        windows::Win32::System::Threading::PROCESS_SET_QUOTA | windows::Win32::System::Threading::PROCESS_QUERY_INFORMATION,
+                        false,
+                        pid,
+                    );
+                    if let Ok(handle) = handle {
+                        let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(handle);
+                        let _ = windows::Win32::Foundation::CloseHandle(handle);
+                    }
+                }
             }
         }
     }

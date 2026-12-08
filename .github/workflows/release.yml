@@ -125,7 +125,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
-          name: Desktop Island ${{ github.event.inputs.tag || github.ref_name }}
+          name: исправление багов — Desktop Island ${{ github.event.inputs.tag || github.ref_name }}
           make_latest: true
           # Список изменений из файла: его первые пункты показывает уведомление об обновлении в острове.
           body_path: .github/release-notes.md

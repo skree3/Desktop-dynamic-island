@@ -1,6 +1,6 @@
 //! Индикаторы: смена раскладки и Caps Lock (короткое уведомление без звука),
 //! режим «в самолёте» (самолётик летит, пока режим включён) и подключение VPN
-//! (Happ, INCY). Один фоновый опрос: клавиатура — 150 мс, радио и VPN — 2 с.
+//! (Happ, INCY). Один фоновый опрос: клавиатура — 250 мс, радио и VPN — 3,25 с.
 
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -208,7 +208,13 @@ impl IndicatorsModule {
             loop {
                 let cfg = st.settings();
                 if cfg.keyboard.layout || cfg.keyboard.caps {
-                    let k = tauri::async_runtime::spawn_blocking(|| KbdState { layout: os::keyboard::layout(), caps: os::keyboard::caps() }).await.unwrap_or_default();
+                    let mut k = tauri::async_runtime::spawn_blocking(|| KbdState { layout: os::keyboard::layout(), caps: os::keyboard::caps() }).await.unwrap_or_default();
+                    // При фокусе на самом острове или окне настроек layout() может
+                    // временно вернуть None. Не затираем последнее состояние:
+                    // иначе следующее переключение языка становится «первым» и теряется.
+                    if k.layout.is_none() {
+                        k.layout = last_kbd.as_ref().and_then(|prev| prev.layout.clone());
+                    }
                     if let Some(prev) = &last_kbd {
                         if cfg.keyboard.caps && k.caps != prev.caps {
                             Self::kbd_notice(&st, if k.caps { "Caps Lock включён".into() } else { "Caps Lock выключен".into() }, "");
@@ -244,7 +250,7 @@ impl IndicatorsModule {
                     }
                 }
                 tick = tick.wrapping_add(1);
-                tokio::time::sleep(Duration::from_millis(150)).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
         });
     }
