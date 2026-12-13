@@ -167,7 +167,7 @@ impl NotificationsModule {
                 self.task.stop();
             }
             if !self.gave_up.load(Ordering::SeqCst) {
-                self.set_status(st, ListenerStatus { message: "Получение системных уведомлений отключено в настройках".into(), ..self.status() });
+                self.set_status(st, ListenerStatus { available: false, message: "Получение системных уведомлений отключено в настройках".into(), ..self.status() });
             }
             return;
         }
@@ -277,7 +277,6 @@ impl NotificationsModule {
             (NotificationKind::Internal, "update") if n.source == "updater" => {
                 let (app, st) = (app.clone(), st.clone());
                 st.events.dismiss(notification_id);
-                st.events.push(crate::events::internal_notification("updater:progress", "Desktop Island", "Загружаю обновление…", "Приложение перезапустится само", Priority::Normal));
                 tauri::async_runtime::spawn_blocking(move || {
                     if let Err(e) = crate::modules::updater::install_and_quit(&app, &st) {
                         st.events.push(crate::events::internal_notification("updater", "Desktop Island", "Обновление не установлено", e.to_string(), Priority::High));

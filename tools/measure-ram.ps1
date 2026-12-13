@@ -1,15 +1,15 @@
 # Суммарная память Desktop Island: основной процесс + все дочерние процессы WebView2.
 # Использование: powershell -File tools/measure-ram.ps1 [-Label "сценарий"]
-param([string]$Label = "")
+param([string]$Label = "", [uint32]$RootId = 0)
 $procs = Get-CimInstance Win32_Process
-$root = $procs | Where-Object { $_.Name -eq "desktop-island.exe" } | Select-Object -First 1
+$root = $procs | Where-Object { $(if ($RootId) { $_.ProcessId -eq $RootId } else { $_.Name -eq "desktop-island.exe" }) } | Select-Object -First 1
 if (-not $root) { Write-Output "desktop-island.exe не запущен"; exit 1 }
 $ids = New-Object System.Collections.Generic.HashSet[uint32]
 [void]$ids.Add($root.ProcessId)
 do {
   $added = $false
   foreach ($p in $procs) {
-    if (-not $ids.Contains($p.ProcessId) -and $ids.Contains($p.ParentProcessId)) { [void]$ids.Add($p.ProcessId); $added = $true }
+    if ($p.Name -eq "msedgewebview2.exe" -and -not $ids.Contains($p.ProcessId) -and $ids.Contains($p.ParentProcessId)) { [void]$ids.Add($p.ProcessId); $added = $true }
   }
 } while ($added)
 $rows = foreach ($id in $ids) {

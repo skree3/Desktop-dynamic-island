@@ -106,7 +106,7 @@ pub async fn island_ready(app: AppHandle, state: State<'_, Shared>) -> AppResult
     // Остров стал видимым — модули, зависящие от этого (баннеры «только в острове»), включаются.
     crate::modules::reconcile(&app, st);
     crate::tray::refresh(&app);
-    // После запуска остров свёрнут — через 20 с память ужимается.
+    // После запуска остров свёрнут — через 10 с память ужимается.
     window::island_memory_saver(&app, true);
     Ok(())
 }
@@ -189,26 +189,10 @@ pub struct MemoryReport {
 #[tauri::command]
 pub async fn perf_memory() -> AppResult<MemoryReport> {
     tauri::async_runtime::spawn_blocking(|| {
-        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate};
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate};
         let mut sys = sysinfo::System::new();
         sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_memory());
-        let root = Pid::from_u32(std::process::id());
-        let mut ours = vec![root];
-        // Обходим дерево потомков (WebView2 создаёт несколько уровней процессов).
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for (pid, p) in sys.processes() {
-                if !ours.contains(pid) {
-                    if let Some(parent) = p.parent() {
-                        if ours.contains(&parent) {
-                            ours.push(*pid);
-                            changed = true;
-                        }
-                    }
-                }
-            }
-        }
+        let ours = window::app_processes(&sys);
         let mut processes: Vec<ProcessMem> = ours
             .iter()
             .filter_map(|pid| sys.process(*pid))
@@ -294,6 +278,7 @@ pub async fn pick_path(app: AppHandle, kind: String) -> AppResult<Option<String>
             }
             "icon" => d.add_filter("Изображения", &["png", "jpg", "jpeg", "svg", "ico", "webp"]).set_title("Выберите иконку").blocking_pick_file(),
 
+            "downloads" => d.set_title("Выберите папку загрузок").blocking_pick_folder(),
             "plugin" => d.set_title("Выберите папку плагина (с manifest.json)").blocking_pick_folder(),
             _ => return Err(AppError::invalid("неизвестный тип выбора")),
         };

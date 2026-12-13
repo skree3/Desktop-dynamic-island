@@ -16,8 +16,9 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> AppResult<T> + Send + '
 // ---- клавиатура ----
 
 #[tauri::command]
-pub async fn kbd_state() -> AppResult<KbdState> {
-    blocking(|| Ok(KbdState { layout: os::keyboard::layout(), caps: os::keyboard::caps() })).await
+pub async fn kbd_state(state: State<'_, Shared>) -> AppResult<KbdState> {
+    let previous = state.indicators.kbd();
+    blocking(move || Ok(KbdState { layout: os::keyboard::layout().or(previous.layout), caps: os::keyboard::caps() })).await
 }
 
 #[tauri::command]

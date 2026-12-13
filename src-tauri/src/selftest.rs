@@ -16,7 +16,9 @@ fn check<T: std::fmt::Debug + Send + 'static>(name: &str, f: impl FnOnce() -> T 
         Ok(v) => {
             let mut text = format!("{v:?}");
             if text.len() > 600 {
-                text.truncate(600);
+                let mut end = 600;
+                while !text.is_char_boundary(end) { end -= 1; }
+                text.truncate(end);
                 text.push_str("…");
             }
             println!("[{:>6} ms] {name}: {text}", started.elapsed().as_millis());

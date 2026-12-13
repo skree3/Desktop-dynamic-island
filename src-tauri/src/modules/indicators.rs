@@ -1,6 +1,6 @@
 //! Индикаторы: смена раскладки и Caps Lock (короткое уведомление без звука),
 //! режим «в самолёте» (самолётик летит, пока режим включён) и подключение VPN
-//! (Happ, INCY). Один фоновый опрос: клавиатура — 250 мс, радио и VPN — 3,25 с.
+//! (Happ, INCY). Клавиатура и сеть опрашиваются независимо.
 
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -201,34 +201,36 @@ impl IndicatorsModule {
         let app = app.clone();
         let st = st.clone();
         self.task.start(async move {
-            let mut last_kbd: Option<KbdState> = None;
-            let mut last_air: Option<bool> = None;
-            let mut last_vpn: Option<bool> = None;
-            let mut tick: u64 = 0;
-            loop {
-                let cfg = st.settings();
-                if cfg.keyboard.layout || cfg.keyboard.caps {
-                    let mut k = tauri::async_runtime::spawn_blocking(|| KbdState { layout: os::keyboard::layout(), caps: os::keyboard::caps() }).await.unwrap_or_default();
-                    // При фокусе на самом острове или окне настроек layout() может
-                    // временно вернуть None. Не затираем последнее состояние:
-                    // иначе следующее переключение языка становится «первым» и теряется.
-                    if k.layout.is_none() {
-                        k.layout = last_kbd.as_ref().and_then(|prev| prev.layout.clone());
-                    }
-                    if let Some(prev) = &last_kbd {
-                        if cfg.keyboard.caps && k.caps != prev.caps {
-                            Self::kbd_notice(&st, if k.caps { "Caps Lock включён".into() } else { "Caps Lock выключен".into() }, "");
-                        } else if cfg.keyboard.layout && k.layout.is_some() && k.layout != prev.layout && prev.layout.is_some() {
-                            Self::kbd_notice(&st, k.layout.clone().unwrap_or_default(), "Раскладка клавиатуры");
+            // Медленные COM-запросы к радиомодулям не задерживают смену языка.
+            let keyboard = async {
+                let mut last_kbd: Option<KbdState> = None;
+                loop {
+                    let cfg = st.with_settings(|s| s.keyboard.clone());
+                    if cfg.layout || cfg.caps {
+                        if let Ok(mut k) = tauri::async_runtime::spawn_blocking(|| KbdState { layout: os::keyboard::layout(), caps: os::keyboard::caps() }).await {
+                            if let Some(prev) = &last_kbd {
+                                if k.layout.is_none() { k.layout.clone_from(&prev.layout); }
+                                if cfg.layout && prev.layout.is_some() && k.layout != prev.layout {
+                                    Self::kbd_notice(&st, k.layout.clone().unwrap_or_default(), "Раскладка клавиатуры");
+                                } else if cfg.caps && k.caps != prev.caps {
+                                    Self::kbd_notice(&st, if k.caps { "Caps Lock включён".into() } else { "Caps Lock выключен".into() }, "");
+                                }
+                            }
+                            if last_kbd.as_ref() != Some(&k) {
+                                *st.indicators.kbd.lock().unwrap_or_else(|p| p.into_inner()) = k.clone();
+                                let _ = app.emit("island://kbd", &k);
+                                last_kbd = Some(k);
+                            }
                         }
-                    }
-                    if last_kbd.as_ref() != Some(&k) {
-                        *st.indicators.kbd.lock().unwrap_or_else(|p| p.into_inner()) = k.clone();
-                        let _ = app.emit("island://kbd", &k);
-                        last_kbd = Some(k);
-                    }
+                    } else { last_kbd = None; }
+                    tokio::time::sleep(Duration::from_millis(if cfg!(windows) { 120 } else { 350 })).await;
                 }
-                if tick % 13 == 0 {
+            };
+            let network = async {
+                let mut last_air: Option<bool> = None;
+                let mut last_vpn: Option<bool> = None;
+                loop {
+                    let cfg = st.with_settings(|s| s.vpn.clone());
                     let air = tauri::async_runtime::spawn_blocking(os::network::airplane_on).await.ok().flatten();
                     if let Some(on) = air {
                         if last_air != Some(on) {
@@ -236,22 +238,22 @@ impl IndicatorsModule {
                             last_air = Some(on);
                         }
                     }
-                    if cfg.vpn.client != "none" {
+                    if cfg.client != "none" {
                         let st2 = st.clone();
                         let v = tauri::async_runtime::spawn_blocking(move || vpn_status(&st2)).await.unwrap_or_default();
                         if !v.client.is_empty() {
                             if let Some(prev) = last_vpn {
-                                if prev != v.connected && cfg.vpn.notify {
+                                if prev != v.connected && cfg.notify {
                                     st.indicators.flash(&st, "vpn", if v.connected { "VPN подключён".into() } else { "VPN отключён".into() }, Some(v.name.clone()), 2200);
                                 }
                             }
                             last_vpn = Some(v.connected);
                         }
                     }
+                    tokio::time::sleep(Duration::from_secs(3)).await;
                 }
-                tick = tick.wrapping_add(1);
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
+            };
+            tokio::join!(keyboard, network);
         });
     }
 }

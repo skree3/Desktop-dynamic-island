@@ -1,37 +1,226 @@
-//! Загрузки браузеров: пока файл скачивается, свёрнутый остров показывает его имя,
-//! размер и скорость; по окончании приходит уведомление с кнопками «Открыть»,
-//! «В папке» и «На полку».
-//!
-//! Браузеры не сообщают прогресс другим программам, поэтому следим за папкой
-//! «Загрузки»: Chrome/Edge/Яндекс пишут во временный *.crdownload, Firefox — *.part,
-//! Opera — *.opdownload. Общий размер файла заранее неизвестен — показываем
-//! скачанный объём и скорость. Опрос раз в 1,5 с — это один listing папки.
-
-use std::collections::HashMap;
+//! Загрузки браузеров, менеджеров загрузок и торрент-клиентов.
+//! События файловой системы ловят даже короткие скачивания. Размер проверяем
+//! только у временных файлов, полный обход — при запуске и для сверки.
+use notify::event::{ModifyKind, RenameMode};
+use notify::{Event, EventKind, RecursiveMode, Watcher};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 use tauri::AppHandle;
+use tokio::sync::mpsc;
 
 use crate::core::state::Shared;
 use crate::core::task::TaskSlot;
 use crate::database::now_ms;
 use crate::events::{internal_notification, Activity, NotificationAction, Priority};
 
-const TEMP_EXT: &[&str] = &["crdownload", "part", "opdownload", "partial"];
-/// Файл, который не растёт дольше этого времени, считаем брошенным.
-const STALL_MS: i64 = 20_000;
+const TEMP_EXT: &[&str] = &["crdownload", "part", "opdownload", "partial", "filepart", "!qb", "!ut", "!bt", "bc!", "aria2", "fdmdownload"];
+const STALL: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 pub struct DownloadsModule {
     task: TaskSlot,
+    refresh: std::sync::Arc<tokio::sync::Notify>,
+}
+
+type Stamp = (u64, Option<SystemTime>);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = path.symlink_metadata().ok()?;
+    meta.is_file().then(|| (meta.len(), meta.modified().ok()))
 }
 
 struct Tracked {
     size: u64,
-    changed_at: i64,
+    sampled: Instant,
+    changed: Option<Instant>,
     speed: f64,
-    /// Имя готового файла (если его можно узнать по временному).
-    final_name: Option<String>,
+    prior: Option<Stamp>,
+}
+
+#[derive(Default)]
+struct Tracker {
+    files: HashMap<PathBuf, Tracked>,
+    reported: HashMap<PathBuf, Instant>,
+}
+
+fn folders(extra: &[String]) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(dir) = downloads_dir() {
+        let telegram = dir.join("Telegram Desktop");
+        dirs.push(dir);
+        if telegram.is_dir() {
+            dirs.push(telegram);
+        }
+    }
+    dirs.extend(extra.iter().map(PathBuf::from));
+    let mut seen = HashSet::new();
+    dirs.retain(|p| {
+        let key = p.to_string_lossy();
+        seen.insert(if cfg!(windows) { key.to_lowercase() } else { key.into_owned() })
+    });
+    dirs
+}
+
+fn target(p: &Path) -> Option<PathBuf> {
+    final_name(p).map(|name| p.with_file_name(name))
+}
+
+fn sidecar(p: &Path) -> bool {
+    p.extension().is_some_and(|s| s.eq_ignore_ascii_case("aria2"))
+}
+
+#[derive(Debug)]
+enum Change {
+    New(PathBuf),
+    Renamed(PathBuf, PathBuf),
+    Scan,
+}
+
+// Windows отдаёт две последовательные части переименования. Linux дополнительно
+// сообщает пару одним событием с cookie. Не угадываем цель по времени записи.
+fn watch(dirs: &[PathBuf], tx: mpsc::Sender<Change>) -> (Option<notify::RecommendedWatcher>, bool) {
+    let mut from: Option<PathBuf> = None;
+    let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+        let Ok(ev) = res else {
+            from = None;
+            let _ = tx.try_send(Change::Scan);
+            return;
+        };
+        let old = from.take();
+        if ev.need_rescan() {
+            let _ = tx.try_send(Change::Scan);
+            return;
+        }
+        let mut paths = ev.paths.into_iter();
+        let Some(p) = paths.next() else { return };
+        let change = match ev.kind {
+            EventKind::Create(_) if is_temp(&p) => Change::New(p),
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if is_temp(&p) => {
+                let Some(to) = paths.next() else { return };
+                Change::Renamed(p, to)
+            }
+            EventKind::Modify(ModifyKind::Name(RenameMode::From)) if cfg!(windows) && is_temp(&p) => {
+                from = Some(p);
+                return;
+            }
+            EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
+                if let Some(src) = old.filter(|s| s.parent() == p.parent()) {
+                    Change::Renamed(src, p)
+                } else if is_temp(&p) {
+                    Change::New(p)
+                } else { return }
+            }
+            _ => return,
+        };
+        let _ = tx.try_send(change);
+    });
+    let Ok(mut watcher) = watcher else { return (None, false) };
+    let mut ok = true;
+    for dir in dirs {
+        if let Err(e) = watcher.watch(dir, RecursiveMode::NonRecursive) {
+            tracing::debug!(error = %e, "папка загрузок недоступна, повторим опрос");
+            ok = false;
+        }
+    }
+    (Some(watcher), ok)
+}
+
+impl Tracker {
+    fn observe(&mut self, p: PathBuf, now: Instant, initial: bool) {
+        let Some((mut size, _)) = stamp(&p) else { return };
+        if sidecar(&p) {
+            size = target(&p).as_deref().and_then(stamp).map_or(0, |v| v.0);
+        }
+        let entry = self.files.entry(p.clone()).or_insert_with(|| Tracked {
+            size,
+            sampled: now,
+            changed: (!initial).then_some(now),
+            speed: 0.0,
+            prior: target(&p).as_deref().and_then(stamp),
+        });
+        if entry.size != size {
+            let secs = now.saturating_duration_since(entry.sampled).as_secs_f64().max(0.01);
+            let rate = size.saturating_sub(entry.size) as f64 / secs;
+            entry.speed = if size < entry.size || secs > 4.0 || entry.speed == 0.0 { rate } else { entry.speed * 0.6 + rate * 0.4 };
+            entry.changed = Some(now);
+            entry.sampled = now;
+            entry.size = size;
+        }
+    }
+
+    fn scan(&mut self, dirs: &[PathBuf], now: Instant, initial: bool) {
+        for dir in dirs {
+            let Ok(entries) = std::fs::read_dir(dir) else { continue };
+            for e in entries.flatten() {
+                let p = e.path();
+                if is_temp(&p) { self.observe(p, now, initial); }
+            }
+        }
+    }
+
+    fn tick(&mut self, now: Instant, changes: Vec<Change>, dirs: &[PathBuf], scan: bool) -> Vec<PathBuf> {
+        let mut done = HashSet::new();
+        if scan || changes.iter().any(|e| matches!(e, Change::Scan)) {
+            self.scan(dirs, now, false);
+        }
+        for change in changes {
+            match change {
+                Change::New(p) => self.observe(p, now, false),
+                Change::Renamed(from, to) => {
+                    self.files.remove(&from);
+                    if is_temp(&to) {
+                        self.observe(to, now, false);
+                    } else if !sidecar(&from) && from.parent() == to.parent() && stamp(&to).is_some() {
+                        done.insert(to);
+                    }
+                }
+                Change::Scan => {}
+            }
+        }
+        for path in self.files.keys().cloned().collect::<Vec<_>>() {
+            match path.try_exists() {
+                Ok(true) => self.observe(path, now, false),
+                Ok(false) => {
+                    let Some(t) = self.files.remove(&path) else { continue };
+                    // Запасной путь для файловых систем без событий. Удаление
+                    // маркера aria2 само по себе не подтверждает успех.
+                    if sidecar(&path) || t.changed.is_none() { continue; }
+                    if let Some(dest) = target(&path).filter(|p| !is_temp(p)) {
+                        if let Some(s) = stamp(&dest) {
+                            if s.0 >= t.size && Some(s) != t.prior { done.insert(dest); }
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        self.reported.retain(|_, t| now.duration_since(*t) < Duration::from_secs(2));
+        done.into_iter().filter(|p| self.reported.insert(p.clone(), now).is_none()).collect()
+    }
+
+    fn display(&self, now: Instant) -> Option<(String, String)> {
+        let mut count = 0;
+        let mut title = None;
+        let mut total = 0u64;
+        let mut speed = 0.0;
+        for (path, t) in &self.files {
+            let Some(changed) = t.changed else { continue };
+            let age = now.duration_since(changed);
+            if age > STALL { continue; }
+            count += 1;
+            title = final_name(path);
+            total = total.saturating_add(t.size);
+            if age < Duration::from_secs(3) { speed += t.speed; }
+        }
+        if count == 0 { return None }
+        let title = if count == 1 { title.unwrap_or_else(|| "Загрузка".into()) } else { format!("Загрузки: {count}") };
+        let mut subtitle = format_size(total as f64);
+        if speed >= 1.0 {
+            subtitle.push_str(&format!(" · {}/с", format_size(speed)));
+        }
+        Some((title, subtitle))
+    }
 }
 
 pub fn downloads_dir() -> Option<PathBuf> {
@@ -68,7 +257,7 @@ fn is_temp(p: &Path) -> bool {
 /// «file.zip.crdownload» → «file.zip»; «Unconfirmed 123.crdownload» → None.
 fn final_name(p: &Path) -> Option<String> {
     let stem = p.file_stem()?.to_string_lossy().to_string();
-    if stem.starts_with("Unconfirmed ") || stem.starts_with("Не подтверждено ") || stem.is_empty() {
+    if stem.starts_with("Unconfirmed ") || stem.starts_with("Не подтверждено ") || stem.starts_with("Неподтверждено ") || stem.is_empty() || stem == "." || stem == ".." {
         return None;
     }
     Some(stem)
@@ -90,108 +279,86 @@ pub fn format_size(bytes: f64) -> String {
 }
 
 impl DownloadsModule {
-    pub fn set_running(&self, app: &AppHandle, st: &Shared, run: bool) {
-        if run == self.task.is_running() {
-            return;
-        }
+    pub fn refresh(&self) {
+        self.refresh.notify_one();
+    }
+
+    pub fn set_running(&self, _app: &AppHandle, st: &Shared, run: bool) {
+        if run == self.task.is_running() { return; }
         if !run {
             self.task.stop();
             st.events.clear_activity("download");
             return;
         }
-        let _ = app;
         let st = st.clone();
+        let refresh = self.refresh.clone();
         self.task.start(async move {
-            let Some(dir) = downloads_dir() else { return };
-            let mut tracked: HashMap<PathBuf, Tracked> = HashMap::new();
-            let mut first = true;
+            let mut shown = None;
+            let mut tracker = Tracker::default();
             loop {
-                let d = dir.clone();
-                let listing = tauri::async_runtime::spawn_blocking(move || {
-                    let mut temps = vec![];
-                    if let Ok(rd) = std::fs::read_dir(&d) {
-                        for e in rd.flatten() {
-                            let p = e.path();
-                            if is_temp(&p) {
-                                // Размер — у самого файла: в записи каталога Windows он обновляется с задержкой.
-                                let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                                temps.push((p, size));
+                let extra = st.with_settings(|s| s.downloads.folders.clone());
+                let (tx, mut rx) = mpsc::channel(256);
+                // Канал остаётся открыт даже при недоступности системного наблюдателя.
+                let sender = tx.clone();
+                let Ok((dirs, watcher, reliable, initial)) = tauri::async_runtime::spawn_blocking(move || {
+                    let dirs = folders(&extra);
+                    let (watcher, reliable) = watch(&dirs, sender);
+                    tracker.files.retain(|p, _| p.parent().is_some_and(|d| dirs.iter().any(|root| root == d)));
+                    tracker.scan(&dirs, Instant::now(), true);
+                    (dirs, watcher, reliable, tracker)
+                }).await else { return };
+                tracker = initial;
+                let mut last_scan = Instant::now();
+                let reattach = Instant::now();
+                let mut first = true;
+                loop {
+                    let interval = if !tracker.files.is_empty() { 750 } else if reliable { 30_000 } else { 2000 };
+                    let mut changes = vec![];
+                    if !first {
+                        tokio::select! {
+                            _ = refresh.notified() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(interval)) => {}
+                            Some(e) = rx.recv() => {
+                                changes.push(e);
+                                tokio::time::sleep(Duration::from_millis(80)).await;
                             }
                         }
                     }
-                    temps
-                })
-                .await
-                .unwrap_or_default();
-                let now = now_ms();
-
-                // Новые и растущие файлы.
-                for (p, size) in &listing {
-                    match tracked.get_mut(p) {
-                        Some(t) => {
-                            if *size != t.size {
-                                let dt = ((now - t.changed_at).max(1)) as f64 / 1000.0;
-                                let inst = size.saturating_sub(t.size) as f64 / dt;
-                                t.speed = if t.speed == 0.0 { inst } else { t.speed * 0.6 + inst * 0.4 };
-                                t.size = *size;
-                                t.changed_at = now;
-                            }
-                        }
-                        None => {
-                            // Файлы, лежавшие до запуска, не показываем, пока они не начнут расти.
-                            let changed_at = if first { 0 } else { now };
-                            tracked.insert(p.clone(), Tracked { size: *size, changed_at, speed: 0.0, final_name: final_name(p) });
-                        }
+                    first = false;
+                    while changes.len() < 256 {
+                        let Ok(e) = rx.try_recv() else { break };
+                        changes.push(e);
+                    }
+                    let scan = last_scan.elapsed() >= Duration::from_secs(if reliable { 30 } else { 2 }) || changes.len() == 256;
+                    if scan { last_scan = Instant::now(); }
+                    let paths = dirs.clone();
+                    let Ok((next, finished, display)) = tauri::async_runtime::spawn_blocking(move || {
+                        let now = Instant::now();
+                        let done = tracker.tick(now, changes, &paths, scan);
+                        let display = tracker.display(now);
+                        (tracker, done, display)
+                    }).await else { return };
+                    tracker = next;
+                    for p in finished {
+                        st.downloads.finished(&st, &p);
+                    }
+                    if shown != display {
+                        if let Some((title, subtitle)) = &display {
+                            st.events.set_activity(Activity {
+                                id: "download".into(), kind: "download".into(), priority: Priority::Normal,
+                                title: title.clone(), subtitle: Some(subtitle.clone()), icon: None,
+                                progress: None, updated_at: now_ms(), started_at: None,
+                            });
+                        } else { st.events.clear_activity("download"); }
+                        shown = display;
+                    }
+                    // Восстановление подписок после подключения диска или пересоздания папки.
+                    if reattach.elapsed() >= Duration::from_secs(if reliable { 300 } else { 30 }) {
+                        break;
                     }
                 }
-
-                // Исчезнувшие временные файлы: загрузка завершена или отменена.
-                let gone: Vec<PathBuf> = tracked.keys().filter(|k| !listing.iter().any(|(p, _)| p == *k)).cloned().collect();
-                for g in gone {
-                    let Some(t) = tracked.remove(&g) else { continue };
-                    if now - t.changed_at > STALL_MS {
-                        continue; // брошенный файл удалили
-                    }
-                    let done = match &t.final_name {
-                        Some(n) => Some(dir.join(n)).filter(|p| p.is_file()),
-                        None => newest_file(&dir, now),
-                    };
-                    if let Some(path) = done {
-                        st.downloads.finished(&st, &path);
-                    }
-                }
-
-                // Активность в острове.
-                let active: Vec<&Tracked> = tracked.values().filter(|t| now - t.changed_at <= STALL_MS && t.changed_at > 0).collect();
-                if active.is_empty() {
-                    st.events.clear_activity("download");
-                } else {
-                    let total: u64 = active.iter().map(|t| t.size).sum();
-                    let speed: f64 = active.iter().map(|t| t.speed).sum();
-                    let title = if active.len() == 1 {
-                        active[0].final_name.clone().unwrap_or_else(|| "Загрузка".into())
-                    } else {
-                        format!("Загрузки: {}", active.len())
-                    };
-                    let mut subtitle = format_size(total as f64);
-                    if speed > 0.0 {
-                        subtitle.push_str(&format!(" · {}/с", format_size(speed)));
-                    }
-                    st.events.set_activity(Activity {
-                        id: "download".into(),
-                        kind: "download".into(),
-                        priority: Priority::Normal,
-                        title,
-                        subtitle: Some(subtitle),
-                        icon: None,
-                        progress: None,
-                        updated_at: now,
-                        started_at: None,
-                    });
-                }
-                first = false;
-                let wait = if tracked.is_empty() { 2500 } else { 1500 };
-                tokio::time::sleep(Duration::from_millis(wait)).await;
+                drop(watcher);
+                drop(tx);
             }
         });
     }
@@ -215,24 +382,6 @@ impl DownloadsModule {
     }
 }
 
-/// Самый свежий (последние 5 с) обычный файл в папке — имя готовой загрузки Chrome,
-/// которая до конца называлась «Unconfirmed NNN.crdownload».
-fn newest_file(dir: &Path, now: i64) -> Option<PathBuf> {
-    let mut best: Option<(i64, PathBuf)> = None;
-    for e in std::fs::read_dir(dir).ok()?.flatten() {
-        let p = e.path();
-        if !p.is_file() || is_temp(&p) {
-            continue;
-        }
-        let Ok(m) = e.metadata().and_then(|m| m.modified()) else { continue };
-        let ms = m.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-        if now - ms < 5000 && best.as_ref().map(|b| ms > b.0).unwrap_or(true) {
-            best = Some((ms, p));
-        }
-    }
-    best.map(|b| b.1)
-}
-
 /// Действия уведомления «Загрузка завершена».
 pub fn action(st: &Shared, source: &str, action: &str) -> crate::core::error::AppResult<()> {
     let Some(path) = source.strip_prefix("download:") else { return Ok(()) };
@@ -247,6 +396,69 @@ pub fn action(st: &Shared, source: &str, action: &str) -> crate::core::error::Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_rename_and_cancel() {
+        let d = tempfile::tempdir().unwrap();
+        let tmp = d.path().join("Unconfirmed 123.crdownload");
+        let done = d.path().join("Отчёт.pdf");
+        let now = Instant::now();
+        let mut t = Tracker::default();
+        std::fs::write(&tmp, "contents").unwrap();
+        std::fs::rename(&tmp, &done).unwrap();
+        let event = || Change::Renamed(tmp.clone(), done.clone());
+        assert_eq!(t.tick(now, vec![Change::New(tmp.clone()), event()], &[], false), [done.clone()]);
+        assert!(t.tick(now, vec![event()], &[], false).is_empty());
+        std::fs::write(&tmp, "bytes").unwrap();
+        t.tick(now, vec![Change::New(tmp.clone())], &[], false);
+        std::fs::remove_file(tmp).unwrap();
+        std::fs::write(d.path().join("unrelated.pdf"), "other").unwrap();
+        assert!(t.tick(now, vec![], &[], false).is_empty());
+        assert!(t.display(now).is_none());
+    }
+
+    #[test]
+    fn monitor_growth_stall_and_multiple_downloads() {
+        let d = tempfile::tempdir().unwrap();
+        let dirs = [d.path().to_owned()];
+        let part = d.path().join("archive.zip.part");
+        let other = d.path().join("other.bin.!qB");
+        let now = Instant::now();
+        let mut t = Tracker::default();
+        std::fs::write(&part, "old").unwrap();
+        t.scan(&dirs, now, true);
+        assert!(t.display(now).is_none());
+        std::fs::write(&part, "new content").unwrap();
+        std::fs::write(&other, "more").unwrap();
+        let next = now + Duration::from_secs(1);
+        t.tick(next, vec![], &dirs, true);
+        let (title, sub) = t.display(next).unwrap();
+        assert_eq!(title, "Загрузки: 2");
+        assert!(sub.contains("/с"));
+        assert!(!t.display(next + Duration::from_secs(4)).unwrap().1.contains("/с"));
+        assert!(t.display(next + STALL + Duration::from_secs(1)).is_none());
+        let dest = d.path().join("archive.zip");
+        std::fs::rename(&part, &dest).unwrap();
+        assert_eq!(t.tick(next, vec![], &dirs, false), [dest]);
+        assert_eq!(t.display(next).unwrap().0, "other.bin");
+    }
+
+    #[test]
+    fn cancellation_does_not_open_existing_files() {
+        let d = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        for ext in ["filepart", "part", "aria2", "opdownload", "partial", "!ut", "bc!", "fdmdownload"] {
+            let path = d.path().join(format!("test.bin.{ext}"));
+            let dest = d.path().join("test.bin");
+            assert!(is_temp(&path));
+            std::fs::write(&path, "tmp").unwrap();
+            std::fs::write(&dest, "previous file").unwrap();
+            let mut t = Tracker::default();
+            t.observe(path.clone(), now, false);
+            std::fs::remove_file(path).unwrap();
+            assert!(t.tick(now, vec![], &[], false).is_empty());
+        }
+    }
 
     #[test]
     fn names() {

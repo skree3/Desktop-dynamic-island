@@ -632,7 +632,7 @@ pub fn island_memory_saver(app: &AppHandle, collapsed: bool) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         // Свёрнут ненадолго (листают карточки, пришло уведомление) — ничего не делаем.
-        tokio::time::sleep(Duration::from_secs(20)).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
         if MEMORY_GEN.load(Ordering::SeqCst) == gen {
             set_memory_low(&app, true);
         }
@@ -653,34 +653,27 @@ fn set_memory_low(app: &AppHandle, low: bool) {
             }
         });
         if low {
-            unsafe {
-                // WebView2 — отдельные дочерние процессы. Освобождаем их
-                // рабочие наборы, а не только небольшой процесс-хозяин Tauri.
-                use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate};
-                let mut sys = sysinfo::System::new();
-                sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
-                let parent = std::process::id();
-                let mut descendants = vec![Pid::from_u32(parent)];
-                let mut children = Vec::new();
-                while let Some(ancestor) = descendants.pop() {
-                    for child in sys.processes().values().filter(|p| p.parent() == Some(ancestor)) {
-                        if !children.contains(&child.pid().as_u32()) {
-                            children.push(child.pid().as_u32());
-                            descendants.push(child.pid());
+            let state = crate::core::state::shared(app);
+            state.apps.clear_icon_cache();
+            state.music.release_artwork();
+            // При открытых настройках или внешней веб-странице общий браузер занят.
+            if app.webview_windows().len() == 1 {
+                tauri::async_runtime::spawn_blocking(move || {
+                    use windows::Win32::Foundation::CloseHandle;
+                    use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+                    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA};
+                    let mut sys = sysinfo::System::new();
+                    sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, sysinfo::ProcessRefreshKind::nothing());
+                    for pid in app_processes(&sys) {
+                        if state.flags.island_expanded.load(Ordering::Acquire) { break; }
+                        unsafe {
+                            if let Ok(handle) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, false, pid.as_u32()) {
+                                let _ = EmptyWorkingSet(handle);
+                                let _ = CloseHandle(handle);
+                            }
                         }
                     }
-                }
-                for pid in children {
-                    let handle = windows::Win32::System::Threading::OpenProcess(
-                        windows::Win32::System::Threading::PROCESS_SET_QUOTA | windows::Win32::System::Threading::PROCESS_QUERY_INFORMATION,
-                        false,
-                        pid,
-                    );
-                    if let Ok(handle) = handle {
-                        let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(handle);
-                        let _ = windows::Win32::Foundation::CloseHandle(handle);
-                    }
-                }
+                });
             }
         }
     }
@@ -688,4 +681,25 @@ fn set_memory_low(app: &AppHandle, low: bool) {
     {
         let _ = (app, low);
     }
+}
+
+/// Программы, запущенные с панели, не принадлежат острову. Продолжаем обход
+/// только через процессы движка, даже если у другого приложения свой WebView.
+pub fn app_processes(sys: &sysinfo::System) -> Vec<sysinfo::Pid> {
+    let mut ids = vec![sysinfo::Pid::from_u32(std::process::id())];
+    let mut cursor = 0;
+    while cursor < ids.len() {
+        let parent = ids[cursor];
+        cursor += 1;
+        for (pid, p) in sys.processes() {
+            if p.parent() != Some(parent) || ids.contains(pid) { continue; }
+            let name = p.name().to_string_lossy();
+            #[cfg(windows)]
+            let web = name.eq_ignore_ascii_case("msedgewebview2.exe");
+            #[cfg(not(windows))]
+            let web = name.starts_with("WebKit") || name == "bwrap" || name == "xdg-dbus-proxy";
+            if web { ids.push(*pid); }
+        }
+    }
+    ids
 }

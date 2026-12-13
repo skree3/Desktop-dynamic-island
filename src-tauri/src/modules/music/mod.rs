@@ -117,6 +117,11 @@ impl MusicModule {
         }
         if !run {
             self.task.stop();
+            self.release_artwork();
+            self.os_sessions.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            self.sessions.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            st.events.clear_activity("music");
+            st.events.emit(names::MEDIA_SESSIONS, Vec::<MediaSessionInfo>::new());
             return;
         }
         let app = app.clone();
@@ -244,6 +249,10 @@ impl MusicModule {
         self.control(id, action).await
     }
 
+    pub fn release_artwork(&self) {
+        self.artwork.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+
     pub async fn artwork(&self, id: String) -> AppResult<Option<String>> {
         if id.starts_with("phone:") {
             return Ok(self.phone_art.lock().unwrap_or_else(|p| p.into_inner()).get(&id).cloned());
@@ -263,9 +272,15 @@ impl MusicModule {
         let url = tauri::async_runtime::spawn_blocking(move || os::media::artwork(&id2)).await?.unwrap_or(None);
         if let Some(k) = key {
             let mut g = self.artwork.lock().unwrap_or_else(|p| p.into_inner());
-            if g.len() > 6 {
-                g.clear();
+            // Ограничиваем общий размер base64, а не только количество сессий.
+            let bytes = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+            const LIMIT: usize = 6 * 1024 * 1024;
+            g.remove(&id);
+            if bytes(&url) > LIMIT {
+                return Ok(url);
             }
+            let used = g.values().map(|(_, u)| bytes(u)).sum::<usize>();
+            if g.len() >= 6 || used + bytes(&url) > LIMIT { g.clear(); }
             g.insert(id, (k, url.clone()));
         }
         Ok(url)

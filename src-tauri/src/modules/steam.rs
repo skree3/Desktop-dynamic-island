@@ -193,10 +193,12 @@ impl ContentLog {
         let Ok(mut f) = std::fs::File::open(&self.path) else { return };
         let meta = f.metadata().ok();
         let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-        let first = self.grew_at.is_none() && self.offset == 0;
         if len < self.offset {
             self.offset = 0; // журнал начат заново
+            self.apps.clear();
+            self.grew_at = None;
         }
+        let first = self.grew_at.is_none() && self.offset == 0;
         if len == self.offset {
             return;
         }
@@ -293,7 +295,7 @@ impl SteamModule {
             let mut mtimes: HashMap<PathBuf, SystemTime> = HashMap::new();
             let mut manifests: HashMap<PathBuf, Manifest> = HashMap::new();
             let mut tracked: HashMap<String, Tracked> = HashMap::new();
-            let mut meter = NetMeter::new();
+            let mut meter = None;
             let mut clog = Some(ContentLog::new(&root));
             let mut last_tick = Instant::now();
             loop {
@@ -341,7 +343,6 @@ impl SteamModule {
                     manifests.insert(p, man);
                 }
 
-                let speed = meter.sample();
                 let dt = last_tick.elapsed().as_secs_f64();
                 last_tick = Instant::now();
 
@@ -377,6 +378,12 @@ impl SteamModule {
                         }
                     }
                 }
+                let speed = if active.iter().any(|m| !m.paused()) {
+                    meter.get_or_insert_with(NetMeter::new).sample()
+                } else {
+                    meter = None;
+                    0.0
+                };
                 for m in &active {
                     let t = tracked.entry(m.appid.clone()).or_insert_with(|| Tracked { manifest: m.clone(), estimate: m.downloaded as f64, last_seen: Instant::now() });
                     if t.manifest.downloaded != m.downloaded || t.manifest.total != m.total {

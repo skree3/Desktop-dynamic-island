@@ -846,6 +846,32 @@ fn safe_file_name(name: &str) -> String {
     if clean.is_empty() { "файл с телефона".into() } else { clean }
 }
 
+// Пока передача не завершена, в каталоге нет файла с конечным именем.
+// Два параллельных приёма одного имени никогда не перезаписывают друг друга.
+fn save_received(mut temp: tempfile::TempPath, dir: &std::path::Path, name: &str) -> std::io::Result<std::path::PathBuf> {
+    let (stem, ext) = name.rsplit_once('.').map_or((name, String::new()), |(s, e)| (s, format!(".{e}")));
+    for i in 0..10_000 {
+        let path = if i == 0 { dir.join(name) } else { dir.join(format!("{stem} ({i}){ext}")) };
+        match temp.persist_noclobber(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => temp = e.path,
+            Err(e) => return Err(e.error),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "нет свободного имени файла"))
+}
+
+#[test]
+fn phone_files_do_not_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("Фото.jpg");
+    std::fs::write(&first, "оригинал").unwrap();
+    let tmp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    let second = save_received(tmp.into_temp_path(), dir.path(), &safe_file_name("../Фото.jpg")).unwrap();
+    assert_eq!(second, dir.path().join("Фото (1).jpg"));
+    assert_eq!(std::fs::read_to_string(first).unwrap(), "оригинал");
+}
+
 /// Принимает файл с телефона: подключаемся к его порту, TLS как клиент,
 /// сохраняем в «Загрузки» и кладём на полку.
 async fn receive_file(st: Shared, target: SocketAddr, file: String, size: i64, device: String) {
@@ -853,52 +879,57 @@ async fn receive_file(st: Shared, target: SocketAddr, file: String, size: i64, d
     let dir = crate::modules::downloads::downloads_dir().unwrap_or_else(|| st.paths.data.join("phone-files"));
     let _ = std::fs::create_dir_all(&dir);
     let name = safe_file_name(&file);
-    let mut path = dir.join(&name);
-    let mut n = 1;
-    while path.exists() {
-        let (stem, ext) = match name.rsplit_once('.') {
-            Some((s, e)) => (s.to_string(), format!(".{e}")),
-            None => (name.clone(), String::new()),
-        };
-        path = dir.join(format!("{stem} ({n}){ext}"));
-        n += 1;
-    }
-    let result: Result<u64, String> = async {
-        let dir = phone_dir(&st);
-        let ident = net::Identity::load_or_create(&dir)?;
+    let activity_id = format!("phone-file:{}", uuid::Uuid::new_v4());
+    let result: Result<_, String> = async {
+        let ident = net::Identity::load_or_create(&phone_dir(&st))?;
         let cfg = ident.client_config()?;
         let stream = tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect(target)).await.map_err(|_| "телефон не отвечает".to_string())?.map_err(|e| e.to_string())?;
         let mut tls = tokio_rustls::TlsConnector::from(cfg).connect(rustls::pki_types::ServerName::IpAddress(target.ip().into()), stream).await.map_err(|e| e.to_string())?;
-        let mut out = tokio::fs::File::create(&path).await.map_err(|e| e.to_string())?;
+        let tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+        let (file, pending) = tmp.into_parts();
+        let mut out = tokio::fs::File::from_std(file);
+        let mut last = std::time::Instant::now();
         let mut buf = vec![0u8; 64 * 1024];
         let mut total: u64 = 0;
-        loop {
-            let n = tls.read(&mut buf).await.unwrap_or(0);
+        while size < 0 || total < size as u64 {
+            let n = tokio::time::timeout(Duration::from_secs(60), tls.read(&mut buf)).await
+                .map_err(|_| "телефон не отвечает".to_string())?.map_err(|e| e.to_string())?;
+            if size >= 0 && total + n as u64 > size as u64 {
+                return Err("размер файла не совпал".into());
+            }
             if n == 0 {
                 break;
             }
             out.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
             total += n as u64;
-            if size >= 0 && total >= size as u64 {
-                break;
+            if last.elapsed() >= Duration::from_millis(400) && st.with_settings(|s| s.modules.downloads) {
+                last = std::time::Instant::now();
+                st.events.set_activity(crate::events::Activity {
+                    id: activity_id.clone(), kind: "download".into(), priority: Priority::Normal,
+                    title: name.clone(), subtitle: Some(crate::modules::downloads::format_size(total as f64)),
+                    icon: None, progress: (size > 0).then(|| total as f64 / size as f64),
+                    started_at: None, updated_at: now_ms(),
+                });
             }
         }
         out.flush().await.map_err(|e| e.to_string())?;
         if size >= 0 && total < size as u64 {
             return Err("передача прервалась".into());
         }
-        Ok(total)
+        drop(out);
+        let path = save_received(pending, &dir, &name).map_err(|e| e.to_string())?;
+        Ok((path, total))
     }
     .await;
+    st.events.clear_activity(&activity_id);
     match result {
-        Ok(bytes) => {
+        Ok((path, bytes)) => {
             let p = path.to_string_lossy().to_string();
             let _ = crate::modules::shelf::add(&st, &[p]);
             let size = crate::modules::downloads::format_size(bytes as f64);
             st.events.push(phone_notification(format!("phone:file:{}", now_ms()), &device, format!("Файл с телефона: {}", path.file_name().map(|f| f.to_string_lossy()).unwrap_or_default()), format!("{size} · лежит на полке и в «Загрузках»"), Priority::Normal, vec![]));
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&path);
             st.events.push(phone_notification(format!("phone:file:{}", now_ms()), &device, "Файл не получен".into(), e, Priority::Normal, vec![]));
         }
     }

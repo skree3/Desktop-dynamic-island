@@ -3,12 +3,11 @@
 // высоту и углы — форма плавно «перетекает» без перелёта. Окно подгоняется
 // точно под содержимое: при увеличении — сразу, при уменьшении — после анимации.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, type Transition } from "motion/react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { CompactView } from "./CompactView";
-import { ExpandedView } from "./ExpandedView";
 import { NotificationView } from "./NotificationView";
 import { ipc } from "../services/ipc";
 import { useApp } from "../stores/app";
@@ -18,6 +17,7 @@ import { playSound, stopSound } from "../utils/sounds";
 
 /** Поле по бокам окна под вогнутые «мостики» к краю экрана. */
 const SIDE = 14;
+const ExpandedView = lazy(() => import("./ExpandedView").then((m) => ({ default: m.ExpandedView })));
 const COMPACT_H = 34;
 const HEADER_H = 42;
 const MAX_EXPANDED_H = 520;
@@ -35,16 +35,26 @@ function useShellSpring(): { shell: Transition; content: Transition; ms: number 
   };
 }
 
-/** Окно острова постоянного размера: самый большой вид острова плюс поле под тень.
- *  Меняется только форма внутри — WebView не перестраивается на каждом кадре,
- *  поэтому остров не дёргается. */
+/** Для часов и уведомлений достаточно 144 пикселей (самое высокое — 138).
+ * Увеличиваем окно один раз при раскрытии, уменьшаем после окончания анимации. */
 const FRAME_W = 384;
 const SHADOW = 24;
 
-function useFixedFrame(scale: number) {
+function useFrame(scale: number, expanded: boolean, settleMs: number) {
+  const previous = useRef(0);
   useEffect(() => {
-    ipc.islandResize(Math.ceil(FRAME_W * scale + SIDE * 2), Math.ceil(MAX_EXPANDED_H * scale + SHADOW)).catch(() => {});
-  }, [scale]);
+    const height = Math.ceil((expanded ? MAX_EXPANDED_H : 144) * scale + SHADOW);
+    const resize = () => {
+      previous.current = height;
+      ipc.islandResize(Math.ceil(FRAME_W * scale + SIDE * 2), height).catch(() => {});
+    };
+    if (height >= previous.current) {
+      resize();
+      return;
+    }
+    const timer = window.setTimeout(resize, settleMs + 100);
+    return () => window.clearTimeout(timer);
+  }, [scale, expanded, settleMs]);
 }
 
 /** Область, где остров принимает мышь (остальное окно пропускает клики насквозь).
@@ -69,6 +79,7 @@ function useHitbox(width: number, height: number, settleMs: number) {
         ipc.islandHitbox(W, H).catch(() => {});
       }, settleMs + 40);
     }
+    return () => window.clearTimeout(timer.current);
   }, [width, height, settleMs]);
 }
 
@@ -136,7 +147,7 @@ export function Island() {
   const radius = mode === "expanded" ? r * scale : mode === "notification" && !kbdNotice ? Math.max(6, r - 2) * scale : Math.min(size.h / 2, r === 30 ? size.h / 2 : r * scale);
   const topRadius = attached ? 0 : radius;
 
-  useFixedFrame(scale);
+  useFrame(scale, mode === "expanded", ms);
   useHitbox(size.w, size.h, ms);
 
   // Свой звук острова при новом уведомлении (системный приглушён режимом «Не беспокоить»).
@@ -308,7 +319,7 @@ export function Island() {
           <AnimatePresence mode="wait" initial={false}>
             {mode === "expanded" ? (
               <motion.div key="expanded" className="layer" initial={{ opacity: 0, filter: "blur(6px)" }} animate={{ opacity: 1, filter: "blur(0px)" }} exit={{ opacity: 0, transition: { duration: 0.08 } }} transition={content}>
-                <ExpandedView panels={panels} onHeight={setContentH} />
+                <Suspense fallback={null}><ExpandedView panels={panels} onHeight={setContentH} /></Suspense>
               </motion.div>
             ) : mode === "notification" && notification ? (
               <motion.div key={`n-${notification.id}`} className="layer" initial={{ opacity: 0, filter: "blur(6px)", y: -4 }} animate={{ opacity: 1, filter: "blur(0px)", y: 0 }} exit={{ opacity: 0, transition: { duration: 0.08 } }} transition={content}>

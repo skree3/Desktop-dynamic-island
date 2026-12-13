@@ -1,6 +1,6 @@
 // Компактное состояние: самая приоритетная активность (таймер, музыка, плагин) или часы.
 
-import { memo, useEffect } from "react";
+import { memo, useEffect, useState } from "react";
 import { ArrowDownToLine, Battery, CalendarClock, Target, BatteryCharging, BellOff, Cpu, ExternalLink, Hourglass, Mic, MicOff, Music2, Phone, Plane, Puzzle, Rocket, ShieldCheck, ShieldOff, Timer as TimerIcon, Sun, Volume1, Volume2, VolumeX } from "lucide-react";
 import { useNow } from "../hooks/common";
 import { currentLine, useLyrics } from "../hooks/useLyrics";
@@ -153,7 +153,7 @@ function DownloadCompact({ activity }: { activity: Activity }) {
         {activity.subtitle && <small>{activity.subtitle}</small>}
       </div>
       <span className="download-bar" aria-hidden>
-        <i />
+        <i style={activity.progress == null ? undefined : { left: 0, animation: "none", width: (activity.progress * 100) + "%" }} />
       </span>
     </div>
   );
@@ -295,15 +295,29 @@ function SteamCompact({ activity }: { activity: Activity }) {
   );
 }
 
+const clockTime = new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" });
+const clockDate = new Intl.DateTimeFormat("ru-RU", { weekday: "short", day: "numeric", month: "short" });
+
 function Clock() {
-  const now = useNow(1000);
+  const [now, setNow] = useState(Date.now);
+  const paused = useIsland((s) => s.gameMode.active);
+  useEffect(() => {
+    if (paused) return;
+    let timer: number;
+    const tick = () => {
+      const ms = Date.now();
+      setNow(ms);
+      timer = window.setTimeout(tick, 60_000 - (ms % 60_000));
+    };
+    tick();
+    return () => window.clearTimeout(timer);
+  }, [paused]);
   const showCpu = useApp((s) => s.settings?.systemMonitor.showInCompact && s.settings.modules.systemMonitor);
-  const cpu = useSys((s) => s.snapshot?.cpu);
-  const d = new Date(now);
+  const cpu = useSys((s) => showCpu ? s.snapshot?.cpu : undefined);
   return (
     <div className="compact-row clock">
-      <span className="clock-time mono">{d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}</span>
-      <span className="clock-date">{d.toLocaleDateString("ru-RU", { weekday: "short", day: "numeric", month: "short" })}</span>
+      <span className="clock-time mono">{clockTime.format(now)}</span>
+      <span className="clock-date">{clockDate.format(now)}</span>
       {showCpu && (
         <span className="compact-metric">
           <Cpu size={12} /> {cpu != null ? `${Math.round(cpu)}%` : "—"}
@@ -320,12 +334,12 @@ export function CompactView({ top }: { top: Activity | null }) {
   const greeting = useIsland((s) => s.greeting);
   const osd = useIsland((s) => s.osd);
   let content;
-  if (greeting) content = <Greeting text={greeting} />;
   if (osd) content = <OsdView o={osd} />;
+  else if (greeting) content = <Greeting text={greeting} />;
   else if (top?.id === "launch") content = <LaunchPulse activity={top} />;
   else if (top?.id === "flash") content = <FlashCompact activity={top} />;
   else if (top?.id === "call") content = <CallCompact activity={top} />;
-  else if (top?.id === "download") content = <DownloadCompact activity={top} />;
+  else if (top?.kind === "download") content = <DownloadCompact activity={top} />;
   else if (top?.id === "steam") content = <SteamCompact activity={top} />;
   else if (top?.id === "battery") content = <BatteryPulse activity={top} />;
   else if (top?.id.startsWith("timer:")) content = <TimerCompact activity={top} />;

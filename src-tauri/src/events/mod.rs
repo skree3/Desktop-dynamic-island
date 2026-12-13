@@ -229,9 +229,9 @@ impl EventManager {
 
     /// Пользователь навёл курсор/раскрыл уведомление — продлеваем показ.
     pub fn hold(self: &Arc<Self>, id: &str) {
-        let matches = self.lock().queue.current.as_ref().map(|c| c.id == id).unwrap_or(false);
-        if matches {
-            self.lock().generation += 1; // отменяет текущий таймер
+        let mut g = self.lock();
+        if g.queue.current.as_ref().is_some_and(|c| c.id == id) {
+            g.generation += 1; // отменяет только таймер этого уведомления
         }
     }
 

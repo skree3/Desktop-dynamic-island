@@ -1,7 +1,7 @@
 // Разделы: Карточки, Уведомления, Музыка, Системный монитор, Буфер обмена.
 
 import { useState } from "react";
-import { ArrowDown, ArrowUp, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, FolderPlus, Trash2 } from "lucide-react";
 import { Button, IconButton, Note, Toggle } from "../../components/ui";
 import { useAction, useLoad } from "../../hooks/common";
 import { ipc } from "../../services/ipc";
@@ -20,6 +20,7 @@ const EXTRA_MODULES: { id: ModuleId; label: string; desc: string }[] = [
 ];
 
 export function CardsSection() {
+  const folders = useApp((s) => s.settings!.downloads.folders);
   const cards = useApp((s) => s.cards);
   const modules = useApp((s) => s.settings!.modules);
   const update = useApp((s) => s.update);
@@ -90,6 +91,26 @@ export function CardsSection() {
           </Field>
         ))}
       </Group>
+      {modules.downloads && (
+        <Group title="Папки загрузок">
+          <Field label="Дополнительные папки" description="Системная папка «Загрузки» уже подключена. Добавьте другие места сохранения из браузера, торрент-клиента или WinSCP. Вложенные папки подключаются отдельно.">
+            <Button disabled={folders.length >= 12} onClick={() => run(async () => {
+              const dir = await ipc.pickPath("downloads");
+              if (!dir) return;
+              if (/^(?:[a-z]:[\\/]*|\/)$/i.test(dir)) throw new Error("Выберите папку внутри диска.");
+              await update("downloads", { folders: [...folders, dir] });
+            })}><FolderPlus size={15} /> Добавить папку</Button>
+          </Field>
+          {folders.map((dir) => (
+            <Field key={dir} label={<span style={{ overflowWrap: "anywhere" }}>{dir}</span>}>
+              <IconButton title={`Убрать папку ${dir}`} onClick={() => run(() => update("downloads", { folders: folders.filter((p) => p !== dir) }))}>
+                <Trash2 size={15} />
+              </IconButton>
+            </Field>
+          ))}
+          <p className="small muted">Остров распознаёт загрузки по временным файлам. Скорость видна, пока растёт размер файла.</p>
+        </Group>
+      )}
       {error && <Note kind="error">{error}</Note>}
     </Page>
   );

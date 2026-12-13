@@ -55,6 +55,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let data = app.path().app_data_dir()?;
     let logs = app.path().app_log_dir().unwrap_or_else(|_| data.join("logs"));
     std::fs::create_dir_all(&data)?;
+    modules::updater::UpdaterModule::cleanup_installers(&data);
     *LOG_GUARD.lock().unwrap_or_else(|p| p.into_inner()) = logging::init_tracing(&logs);
 
     let db = Arc::new(Database::open(&data.join("island.db")));
@@ -175,6 +176,13 @@ pub fn run() {
         })
         .setup(setup)
         .on_window_event(|window, event| {
+            if window.label() == window::SETTINGS && matches!(event, WindowEvent::Destroyed) {
+                let app = window.app_handle();
+                let st = core::state::shared(app);
+                if !st.flags.island_expanded.load(Ordering::Acquire) && !st.flags.quitting.load(Ordering::Acquire) {
+                    window::island_memory_saver(app, true);
+                }
+            }
             if window.label() != window::ISLAND {
                 return;
             }

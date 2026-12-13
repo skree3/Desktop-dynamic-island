@@ -172,6 +172,9 @@ impl AppState {
                 crate::core::window::apply_settings_effect(&w, self);
             }
         }
+        if old.downloads.folders != new.downloads.folders {
+            self.downloads.refresh();
+        }
         if old.calendar.urls != new.calendar.urls {
             self.calendar.refresh(self);
         }

@@ -86,6 +86,7 @@ export interface OsdPayload {
 }
 
 export interface Settings {
+  downloads: { folders: string[] };
   general: { launchAtStartup: boolean; backgroundMode: boolean; startHidden: boolean; language: string; checkUpdates: boolean };
   appearance: {
     themeId: string;
@@ -98,6 +99,7 @@ export interface Settings {
     scale: number;
     islandTone: "graphite" | "grey" | "black";
     greeting: boolean;
+    greetingTimes: string[];
     settingsOpacity: number;
     settingsEffect: "none" | "mica" | "acrylic";
     wallpaper: string | null;
@@ -661,6 +663,12 @@ export interface ShelfItem {
   size: number;
   addedAt: number;
   exists: boolean;
+}
+
+export interface UpdateProgress {
+  stage: "preparing" | "downloading" | "verifying" | "installing";
+  downloaded: number;
+  total: number | null;
 }
 
 export interface UpdateInfo {

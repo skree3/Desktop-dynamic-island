@@ -37,13 +37,19 @@ pub struct UpdateInfo {
     /// installer | appimage | page
     pub method: String,
     pub checked_at: i64,
+    #[serde(skip)]
+    tag: String,
+    #[serde(skip)]
+    files: Vec<String>,
 }
 
 #[derive(Default)]
 pub struct UpdaterModule {
     task: TaskSlot,
     last: Mutex<Option<UpdateInfo>>,
-    assets: Mutex<Vec<(String, String)>>,
+    progress: Mutex<Option<UpdateProgress>>,
+    install: Mutex<()>,
+    check: Mutex<()>,
 }
 
 /// Краткое описание изменений из текста релиза: первые пункты списка без разметки.
@@ -142,7 +148,7 @@ fn http_get(url: &str, accept: Option<&str>) -> Result<ureq::Response, ureq::Err
     let send = |a: &ureq::Agent| {
         let mut r = a.get(url).set("User-Agent", "DesktopIsland-Updater");
         if let Some(acc) = accept {
-            r = r.set("Accept", acc);
+            r = r.set("Accept", acc).timeout(Duration::from_secs(20));
         }
         r.call()
     };
@@ -223,140 +229,226 @@ fn install_method() -> &'static str {
     }
 }
 
+struct Release {
+    tag: String,
+    notes: String,
+    files: Vec<String>,
+}
+
+impl Release {
+    fn info(self) -> AppResult<UpdateInfo> {
+        let version = semver::Version::parse(self.tag.strip_prefix('v').unwrap_or(&self.tag))
+            .map_err(|_| AppError::invalid("не удалось определить версию релиза"))?;
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let current_version = semver::Version::parse(&current).map_err(|e| AppError::invalid(e.to_string()))?;
+        Ok(UpdateInfo {
+            current,
+            latest: Some(version.to_string()),
+            available: version.cmp_precedence(&current_version).is_gt() && version.pre.is_empty(),
+            notes: self.notes.chars().take(4000).collect(),
+            page_url: format!("https://github.com/{REPO}/releases/tag/{}", self.tag),
+            method: install_method().into(),
+            checked_at: crate::database::now_ms(),
+            tag: self.tag,
+            files: self.files,
+        })
+    }
+}
+
+impl UpdateInfo {
+    fn url(&self, name: &str) -> AppResult<String> {
+        if !self.files.iter().any(|n| n == name) {
+            return Err(AppError::NotFound(format!("в релизе нет {name}")));
+        }
+        Ok(format!("https://github.com/{REPO}/releases/download/{}/{name}", self.tag))
+    }
+}
+
+fn expected_hash(text: &str, asset: &str) -> AppResult<String> {
+    text.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        (name == asset && parts.next().is_none() && hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()))
+            .then(|| hash.to_ascii_lowercase())
+    }).ok_or_else(|| AppError::system("нет корректной контрольной суммы файла"))
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct UpdateProgress {
+    stage: &'static str,
+    downloaded: u64,
+    total: Option<u64>,
+}
+
+fn copy_verified(
+    mut reader: impl Read,
+    mut file: impl std::io::Write,
+    total: Option<u64>,
+    expected: &str,
+    mut progress: impl FnMut(UpdateProgress),
+) -> AppResult<()> {
+    if total.is_some_and(|n| n == 0 || n > MAX_DOWNLOAD) {
+        return Err(AppError::invalid("недопустимый размер обновления"));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut downloaded = 0;
+    let mut last = std::time::Instant::now();
+    progress(UpdateProgress { stage: "downloading", downloaded, total });
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 { break }
+        downloaded += n as u64;
+        if downloaded > total.unwrap_or(MAX_DOWNLOAD) {
+            return Err(AppError::invalid("превышен размер обновления"));
+        }
+        hasher.update(&buf[..n]);
+        file.write_all(&buf[..n])?;
+        if last.elapsed() >= Duration::from_millis(150) {
+            progress(UpdateProgress { stage: "downloading", downloaded, total });
+            last = std::time::Instant::now();
+        }
+    }
+    if downloaded == 0 || total.is_some_and(|n| n != downloaded) {
+        return Err(AppError::system("файл загружен не полностью"));
+    }
+    file.flush()?;
+    progress(UpdateProgress { stage: "verifying", downloaded, total });
+    if format!("{:x}", hasher.finalize()) != expected {
+        return Err(AppError::system("контрольная сумма не совпала, установка отменена"));
+    }
+    Ok(())
+}
+
+fn download_verified(
+    info: &UpdateInfo,
+    name: &str,
+    dir: &std::path::Path,
+    progress: impl FnMut(UpdateProgress),
+) -> AppResult<tempfile::TempPath> {
+    let url = info.url(name)?;
+    let mut sums = String::new();
+    http_get(&info.url(SUMS)?, Some("text/plain")).map_err(|e| AppError::system(explain(&e)))?
+        .into_reader().take(64 * 1024).read_to_string(&mut sums)?;
+    let expected = expected_hash(&sums, name)?;
+    let resp = http_get(&url, None).map_err(|e| AppError::system(format!("загрузка не удалась: {}", explain(&e))))?;
+    let total = resp.header("Content-Length").and_then(|v| v.parse().ok());
+    let suffix = if name == ASSET_WINDOWS { ".exe" } else { ".AppImage" };
+    let mut file = tempfile::Builder::new().prefix("island-update-").suffix(suffix).tempfile_in(dir)?;
+    copy_verified(resp.into_reader(), &mut file, total, &expected, progress)?;
+    file.as_file().sync_all()?;
+    Ok(file.into_temp_path())
+}
+
 impl UpdaterModule {
     pub fn last(&self) -> Option<UpdateInfo> {
         self.last.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    /// Последний релиз через api.github.com: (версия, описание, страница, файлы).
-    fn latest_via_api() -> AppResult<(String, String, String, Vec<(String, String)>)> {
+    fn latest_via_api() -> AppResult<Release> {
         let resp = http_get(&format!("https://api.github.com/repos/{REPO}/releases/latest"), Some("application/vnd.github+json")).map_err(|e| match e {
             ureq::Error::Status(404, _) => AppError::NotFound("в репозитории пока нет опубликованных релизов".into()),
             other => AppError::system(format!("не удалось проверить обновления: {}", explain(&other))),
         })?;
         let json: serde_json::Value = resp.into_json().map_err(|e| AppError::system(e.to_string()))?;
-        let tag = json["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
-        let assets = json["assets"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|x| Some((x["name"].as_str()?.to_string(), x["browser_download_url"].as_str()?.to_string()))).collect())
-            .unwrap_or_default();
-        let notes = json["body"].as_str().unwrap_or("").to_string();
-        let page = json["html_url"].as_str().map(str::to_string).unwrap_or_else(|| format!("https://github.com/{REPO}/releases/latest"));
-        Ok((tag, notes, page, assets))
+        Ok(Release {
+            tag: json["tag_name"].as_str().unwrap_or("").to_string(),
+            notes: json["body"].as_str().unwrap_or("").to_string(),
+            files: json["assets"].as_array().into_iter().flatten().filter_map(|x| x["name"].as_str().map(str::to_owned)).collect(),
+        })
     }
 
-    pub fn check_blocking(&self) -> AppResult<UpdateInfo> {
-        let (tag, notes, page, assets) = match Self::latest_via_api() {
+    pub fn check_blocking(&self, st: &Shared) -> AppResult<UpdateInfo> {
+        let _check = self.check.lock().unwrap_or_else(|p| p.into_inner());
+        let release = match Self::latest_via_api() {
             Ok(x) => x,
             Err(e @ AppError::NotFound(_)) => return Err(e),
             Err(api_err) => {
                 tracing::info!(error = %api_err, "api.github.com недоступен — проверяем через jsDelivr");
                 let (tag, notes) = latest_via_jsdelivr().map_err(|_| api_err)?;
-                // Имена файлов в релизах постоянные, адреса собираем сами.
-                let assets = [ASSET_WINDOWS, ASSET_APPIMAGE, SUMS]
-                    .iter()
-                    .map(|n| (n.to_string(), format!("https://github.com/{REPO}/releases/download/v{tag}/{n}")))
-                    .collect();
-                (tag.clone(), notes, format!("https://github.com/{REPO}/releases/tag/v{tag}"), assets)
+                Release {
+                    tag: format!("v{tag}"), notes,
+                    files: [ASSET_WINDOWS, ASSET_APPIMAGE, SUMS].into_iter().map(str::to_owned).collect(),
+                }
             }
         };
-        let current = env!("CARGO_PKG_VERSION").to_string();
-        let available = match (semver::Version::parse(&tag), semver::Version::parse(&current)) {
-            (Ok(l), Ok(c)) => l > c,
-            _ => false,
-        };
-        *self.assets.lock().unwrap_or_else(|p| p.into_inner()) = assets;
-        let info = UpdateInfo {
-            current,
-            latest: if tag.is_empty() { None } else { Some(tag) },
-            available,
-            notes: notes.chars().take(4000).collect(),
-            page_url: page,
-            method: install_method().into(),
-            checked_at: crate::database::now_ms(),
-        };
+        let info = release.info()?;
         *self.last.lock().unwrap_or_else(|p| p.into_inner()) = Some(info.clone());
+        st.events.emit("updater://checked", &info);
         Ok(info)
     }
 
-    fn asset_url(&self, name: &str) -> Option<String> {
-        self.assets.lock().ok()?.iter().find(|(n, _)| n == name).map(|(_, u)| u.clone())
+    pub fn progress(&self) -> Option<UpdateProgress> {
+        self.progress.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    fn download(url: &str, dest: &std::path::Path) -> AppResult<String> {
-        let resp = http_get(url, None).map_err(|e| AppError::system(format!("загрузка не удалась: {}", explain(&e))))?;
-        let mut reader = resp.into_reader().take(MAX_DOWNLOAD);
-        let mut file = std::fs::File::create(dest)?;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            std::io::Write::write_all(&mut file, &buf[..n])?;
-        }
-        Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
-    }
-
-    fn expected_hash(&self, asset: &str) -> AppResult<String> {
-        let url = self.asset_url(SUMS).ok_or_else(|| AppError::system("в релизе нет SHA256SUMS.txt — установка отменена"))?;
-        let text = http_get(&url, None).map_err(|e| AppError::system(explain(&e)))?.into_string().map_err(|e| AppError::system(e.to_string()))?;
-        text.lines()
-            .find_map(|l| {
-                let mut parts = l.split_whitespace();
-                let hash = parts.next()?;
-                let name = parts.next()?.trim_start_matches('*');
-                (name == asset).then(|| hash.to_lowercase())
-            })
-            .ok_or_else(|| AppError::system("контрольная сумма для файла не найдена"))
-    }
-
-    /// Скачивает и запускает обновление. Возвращает true, если приложению нужно завершиться.
-    pub fn install_blocking(&self) -> AppResult<bool> {
-        let info = match self.last() {
-            Some(i) => i,
-            None => self.check_blocking()?,
+    fn report(&self, st: &Shared, progress: Option<UpdateProgress>) {
+        use crate::modules::downloads::format_size;
+        *self.progress.lock().unwrap_or_else(|p| p.into_inner()) = progress.clone();
+        st.events.emit("updater://progress", &progress);
+        let Some(p) = progress else {
+            st.events.clear_activity("updater");
+            return;
         };
-        if !info.available {
-            return Err(AppError::invalid("установлена последняя версия"));
-        }
-        match install_method() {
+        let ratio = p.total.filter(|&n| n > 0).map(|n| p.downloaded as f64 / n as f64);
+        let label = match p.stage {
+            "verifying" => "Проверка SHA-256".to_string(),
+            "installing" => "Перезапуск…".to_string(),
+            "downloading" => {
+                let size = format_size(p.downloaded as f64);
+                ratio.map_or_else(|| size.clone(), |v| format!("{size} · {:.0}%", v * 100.0))
+            }
+            _ => "Подготовка…".to_string(),
+        };
+        st.events.set_activity(crate::events::Activity {
+            id: "updater".into(), kind: "download".into(), priority: Priority::High,
+            title: "Обновление".into(), subtitle: Some(label), icon: None,
+            progress: ratio, updated_at: crate::database::now_ms(), started_at: None,
+        });
+    }
+
+    fn install_blocking(&self, st: &Shared, info: &UpdateInfo) -> AppResult<()> {
+        self.report(st, Some(UpdateProgress { stage: "preparing", downloaded: 0, total: None }));
+        let report = |p| self.report(st, Some(p));
+        match info.method.as_str() {
             "installer" => {
-                let url = self.asset_url(ASSET_WINDOWS).ok_or_else(|| AppError::NotFound("в релизе нет установщика для Windows".into()))?;
-                let dir = std::env::temp_dir().join("desktop-island-update");
+                let dir = st.paths.data.join("updates");
                 std::fs::create_dir_all(&dir)?;
-                let dest = dir.join(ASSET_WINDOWS);
-                let hash = Self::download(&url, &dest)?;
-                if hash != self.expected_hash(ASSET_WINDOWS)? {
-                    let _ = std::fs::remove_file(&dest);
-                    return Err(AppError::system("контрольная сумма не совпала — файл повреждён, установка отменена"));
-                }
-                std::process::Command::new(&dest).spawn().map_err(|e| AppError::system(format!("не удалось запустить установщик: {e}")))?;
-                Ok(true)
+                let dest = download_verified(info, ASSET_WINDOWS, &dir, report)?;
+                report(UpdateProgress { stage: "installing", downloaded: 0, total: None });
+                // NSIS из Tauri: пассивная установка в прежний каталог и перезапуск.
+                std::process::Command::new(&dest).args(["/P", "/UPDATE", "/R"]).spawn()
+                    .map_err(|e| AppError::system(format!("не удалось запустить установщик: {e}")))?;
+                // После перезапуска файл удаляет cleanup_installers.
+                let _ = dest.keep();
             }
             "appimage" => {
-                let current = std::path::PathBuf::from(std::env::var_os("APPIMAGE").unwrap_or_default());
-                let url = self.asset_url(ASSET_APPIMAGE).ok_or_else(|| AppError::NotFound("в релизе нет AppImage".into()))?;
-                let tmp = current.with_extension("new");
-                let hash = Self::download(&url, &tmp)?;
-                if hash != self.expected_hash(ASSET_APPIMAGE)? {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(AppError::system("контрольная сумма не совпала — файл повреждён, установка отменена"));
-                }
+                let current = std::env::var_os("APPIMAGE").map(std::path::PathBuf::from)
+                    .ok_or_else(|| AppError::invalid("не найден текущий AppImage"))?;
+                let dir = current.parent().ok_or_else(|| AppError::invalid("не найдена папка AppImage"))?;
+                let tmp = download_verified(info, ASSET_APPIMAGE, dir, report)?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
                     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
                 }
-                std::fs::rename(&tmp, &current)?;
-                std::process::Command::new(&current).spawn().map_err(|e| AppError::system(e.to_string()))?;
-                Ok(true)
+                report(UpdateProgress { stage: "installing", downloaded: 0, total: None });
+                tmp.persist(current).map_err(|e| e.error)?;
             }
-            _ => {
-                crate::platform::os::shell::open_uri(&info.page_url)?;
-                Ok(false)
+            _ => return Err(AppError::unsupported("установка из пакета")),
+        }
+        Ok(())
+    }
+
+    pub fn cleanup_installers(data: &std::path::Path) {
+        if let Ok(files) = std::fs::read_dir(data.join("updates")) {
+            for entry in files.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("island-update-") && name.ends_with(".exe") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
             }
         }
     }
@@ -375,7 +467,7 @@ impl UpdaterModule {
             tokio::time::sleep(Duration::from_secs(15)).await;
             loop {
                 let st2 = st.clone();
-                let wait = match tauri::async_runtime::spawn_blocking(move || st2.updater.check_blocking()).await {
+                let wait = match tauri::async_runtime::spawn_blocking(move || st2.updater.check_blocking(&st2)).await {
                     Ok(Ok(info)) if info.available => st.updater.notify(&st, &info),
                     Ok(Ok(_)) => CHECK_EVERY,
                     Ok(Err(e)) => {
@@ -410,11 +502,11 @@ impl UpdaterModule {
             app_name: "Desktop Island".into(),
             icon: None,
             title: format!("Обновление {} → {latest}", info.current),
-            body: if changes.is_empty() { "Нажмите «Обновить», чтобы установить".into() } else { changes },
+            body: if info.method == "page" { changes } else if changes.is_empty() { "После установки остров перезапустится".into() } else { changes },
             priority: Priority::Normal,
             timestamp: now,
             actions: vec![
-                NotificationAction { id: "update".into(), label: "Обновить".into() },
+                NotificationAction { id: "update".into(), label: if info.method == "page" { "К релизу" } else { "Обновить" }.into() },
                 NotificationAction { id: "dismiss".into(), label: "Позже".into() },
             ],
             open_target: None,
@@ -432,6 +524,54 @@ impl UpdaterModule {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn release_validation() {
+        let version = |tag: &str| Release { tag: tag.into(), notes: String::new(), files: vec![SUMS.into()] }.info();
+        assert!(version("latest").is_err());
+        assert!(version("v2.3.0/../file").is_err());
+        assert!(!version("v99.0.0-rc.2").unwrap().available);
+        assert!(!version(env!("CARGO_PKG_VERSION")).unwrap().available);
+        let info = version("v99.0.0").unwrap();
+        assert!(info.available);
+        assert!(info.url(ASSET_WINDOWS).is_err());
+        assert!(info.url(SUMS).unwrap().ends_with("/download/v99.0.0/SHA256SUMS.txt"));
+    }
+
+    #[test]
+    fn checksum_and_length() {
+        let data = b"contents";
+        let hash = format!("{:x}", Sha256::digest(data));
+        let sums = format!("{} *app.exe\r\n", hash.to_uppercase());
+        assert_eq!(expected_hash(&sums, "app.exe").unwrap(), hash);
+        assert!(expected_hash(&sums, "other.exe").is_err());
+        assert!(expected_hash("abc app.exe", "app.exe").is_err());
+        let mut out = vec![];
+        let mut stages = vec![];
+        copy_verified(&data[..], &mut out, None, &hash, |p| stages.push(p.stage)).unwrap();
+        assert_eq!(out, data);
+        assert_eq!(stages, ["downloading", "verifying"]);
+        for size in [0, 7, 9, MAX_DOWNLOAD + 1] {
+            assert!(copy_verified(&data[..], std::io::sink(), Some(size), &hash, |_| {}).is_err());
+        }
+        assert!(copy_verified(&b"tampered"[..], std::io::sink(), None, &hash, |_| {}).is_err());
+    }
+
+    #[test]
+    #[ignore]
+    fn download_release_without_installing() {
+        let info = UpdaterModule::latest_via_api().unwrap().info().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let asset = if cfg!(windows) { ASSET_WINDOWS } else { ASSET_APPIMAGE };
+        let file = download_verified(&info, asset, dir.path(), |p| {
+            if p.stage == "verifying" { println!("{}: {asset}, {} bytes", info.tag, p.downloaded); }
+        }).unwrap();
+        assert!(file.is_file());
+        drop(file);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
     /// Сетевые проверки обходных путей: `cargo test --lib updater -- --ignored`.
     #[test]
     #[ignore]
@@ -467,9 +607,30 @@ mod tests {
 
 /// Запуск установки из UI/уведомления: при успехе приложение завершается.
 pub fn install_and_quit(app: &AppHandle, st: &Shared) -> AppResult<()> {
-    let quit = st.updater.install_blocking()?;
-    if quit {
-        st.log.info(category::APP, "updater", "запущена установка обновления");
+    let updater = &st.updater;
+    let _lock = updater.install.try_lock().map_err(|_| AppError::invalid("установка уже выполняется"))?;
+    if updater.progress().is_some() {
+        return Err(AppError::invalid("установка уже запущена"));
+    }
+    let info = match updater.last() {
+        Some(i) => i,
+        None => updater.check_blocking(st)?,
+    };
+    if !info.available {
+        return Err(AppError::invalid("установлена последняя версия"));
+    }
+    if info.method == "page" {
+        return crate::platform::os::shell::open_uri(&info.page_url);
+    }
+    if let Err(e) = updater.install_blocking(st, &info) {
+        updater.report(st, None);
+        return Err(e);
+    }
+    st.log.info(category::APP, "updater", "запущена установка обновления");
+    if info.method == "appimage" {
+        crate::tray::prepare_quit(app, st);
+        app.request_restart();
+    } else {
         crate::tray::quit(app, st);
     }
     Ok(())

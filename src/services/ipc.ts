@@ -40,7 +40,7 @@ export const ipc = {
   about: () => call<T.AboutInfo>("about_info"),
   openUrl: (url: string) => call<void>("open_url", { url }),
   openPath: (kind: "data" | "logs" | "plugins") => call<void>("open_path", { kind }),
-  pickPath: (kind: "exe" | "icon" | "plugin") => call<string | null>("pick_path", { kind }),
+  pickPath: (kind: "exe" | "icon" | "plugin" | "downloads") => call<string | null>("pick_path", { kind }),
 
   // настройки
   settings: () => call<T.Settings>("settings_get"),
@@ -201,6 +201,7 @@ export const ipc = {
   // обновления
   updateCheck: () => call<T.UpdateInfo>("update_check"),
   updateLast: () => call<T.UpdateInfo | null>("update_last"),
+  updateProgress: () => call<T.UpdateProgress | null>("update_progress"),
   updateInstall: () => call<void>("update_install"),
 
   // игровой режим

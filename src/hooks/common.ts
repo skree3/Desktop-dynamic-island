@@ -42,29 +42,29 @@ export function useLoad<T>(loader: () => Promise<T>, deps: unknown[] = []) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const mounted = useRef(true);
+  const request = useRef(0);
   const reload = useCallback(async (): Promise<T | null> => {
+    const id = ++request.current;
     setLoading(true);
     try {
       const d = await loader();
-      if (mounted.current) {
+      if (request.current === id) {
         setData(d);
         setError(null);
       }
       return d;
     } catch (e) {
-      if (mounted.current) setError(errorMessage(e));
+      if (request.current === id) setError(errorMessage(e));
       return null;
     } finally {
-      if (mounted.current) setLoading(false);
+      if (request.current === id) setLoading(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);
   useEffect(() => {
-    mounted.current = true;
     reload();
     return () => {
-      mounted.current = false;
+      request.current++;
     };
   }, [reload]);
   return { data, error, loading, reload, setData };

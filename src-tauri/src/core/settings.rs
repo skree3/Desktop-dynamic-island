@@ -50,6 +50,8 @@ pub struct AppearanceSettings {
     pub island_tone: String,
     /// Приветствие («Доброе утро», «Добрый вечер»…) при включении и пробуждении.
     pub greeting: bool,
+    /// Начало утра, дня, вечера и ночи в местном времени.
+    pub greeting_times: [String; 4],
     /// Непрозрачность окна настроек (0.4–1).
     pub settings_opacity: f32,
     /// Эффект под прозрачным окном настроек: none | mica | acrylic.
@@ -86,6 +88,7 @@ impl Default for AppearanceSettings {
             scale: 1.0,
             island_tone: "graphite".into(),
             greeting: true,
+            greeting_times: default_greeting_times(),
             settings_opacity: 1.0,
             settings_effect: "none".into(),
             wallpaper: None,
@@ -605,7 +608,14 @@ pub struct AppsSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
+pub struct DownloadSettings {
+    pub folders: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Settings {
+    pub downloads: DownloadSettings,
     pub general: GeneralSettings,
     pub appearance: AppearanceSettings,
     pub position: PositionSettings,
@@ -630,6 +640,7 @@ pub struct Settings {
 }
 
 pub const SECTIONS: &[&str] = &[
+    "downloads",
     "general",
     "appearance",
     "position",
@@ -670,6 +681,16 @@ fn is_hex_color(s: &str) -> bool {
     (b.len() == 7 || b.len() == 9) && b[0] == b'#' && b[1..].iter().all(|c| c.is_ascii_hexdigit())
 }
 
+fn default_greeting_times() -> [String; 4] {
+    ["04:00", "12:00", "17:00", "00:00"].map(String::from)
+}
+
+fn valid_greeting_times(times: &[String; 4]) -> bool {
+    // Упорядоченный суточный цикл пересекает полночь ровно один раз.
+    times.iter().all(|t| t.len() == 5 && t.as_bytes()[2] == b':' && t.bytes().all(|b| b.is_ascii_digit() || b == b':') && valid_hhmm(t))
+        && (0..4).filter(|&i| times[i] >= times[(i + 1) % 4]).count() == 1
+}
+
 fn valid_hhmm(s: &str) -> bool {
     let parts: Vec<&str> = s.split(':').collect();
     parts.len() == 2
@@ -680,7 +701,17 @@ fn valid_hhmm(s: &str) -> bool {
 impl Settings {
     /// Приводит значения к допустимым диапазонам.
     pub fn sanitize(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        self.downloads.folders.retain(|p| {
+            let path = std::path::Path::new(p);
+            path.is_absolute() && path.parent().is_some() && !p.contains('\0')
+                && seen.insert(if cfg!(windows) { p.to_lowercase() } else { p.clone() })
+        });
+        self.downloads.folders.truncate(12);
         let a = &mut self.appearance;
+        if !valid_greeting_times(&a.greeting_times) {
+            a.greeting_times = default_greeting_times();
+        }
         if !matches!(a.mode.as_str(), "dark" | "light" | "system") {
             a.mode = "system".into();
         }
@@ -830,6 +861,9 @@ impl Settings {
         let target = whole.get_mut(section).ok_or_else(|| AppError::invalid("раздел не найден"))?;
         merge_json(target, value);
         let mut next: Settings = serde_json::from_value(whole)?;
+        if !valid_greeting_times(&next.appearance.greeting_times) {
+            return Err(AppError::invalid("проверьте порядок и время начала приветствий"));
+        }
         next.sanitize();
         *self = next;
         Ok(())
@@ -900,6 +934,25 @@ mod tests {
         s.appearance.font = "custom:My Font.otf".into();
         s.sanitize();
         assert_eq!(s.appearance.font, "custom:My Font.otf");
+    }
+
+    #[test]
+    fn greeting_schedule_and_legacy_settings() {
+        let legacy: AppearanceSettings = serde_json::from_str(r#"{"greeting":false,"scale":1.2}"#).unwrap();
+        assert!(!legacy.greeting);
+        assert_eq!(legacy.scale, 1.2);
+        assert_eq!(legacy.greeting_times, ["04:00", "12:00", "17:00", "00:00"]);
+        let mut s = Settings::default();
+        for times in [["06:30", "11:55", "17:00", "23:00"], ["06:00", "12:10", "18:30", "01:25"]] {
+            s.apply_section("appearance", serde_json::json!({"greetingTimes": times})).unwrap();
+            assert_eq!(s.appearance.greeting_times, times);
+        }
+        for invalid in [["06:00", "06:00", "17:00", "00:00"], ["24:00", "12:00", "17:00", "00:00"], ["08:00", "17:00", "16:00", "01:25"]] {
+            assert!(s.apply_section("appearance", serde_json::json!({"greetingTimes": invalid})).is_err());
+            s.appearance.greeting_times = invalid.map(String::from);
+            s.sanitize();
+            assert_eq!(s.appearance.greeting_times, default_greeting_times());
+        }
     }
 
     #[test]

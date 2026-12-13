@@ -2,7 +2,7 @@
 
 import { create } from "zustand";
 import { events, ipc, on } from "../services/ipc";
-import type { CardInfo, DbStatus, EnvironmentInfo, Settings, SettingsSection, ThemeRow } from "../types";
+import type { Bootstrap, CardInfo, DbStatus, EnvironmentInfo, Settings, SettingsSection, ThemeRow } from "../types";
 
 interface AppStore {
   ready: boolean;
@@ -15,7 +15,7 @@ interface AppStore {
   previewTheme: ThemeRow["data"] | null;
   environment: EnvironmentInfo | null;
   db: DbStatus | null;
-  init: () => Promise<void>;
+  init: () => Promise<Bootstrap>;
   update: <K extends SettingsSection>(section: K, patch: Partial<Settings[K]>) => Promise<void>;
   refreshCards: () => Promise<void>;
   refreshThemes: () => Promise<void>;
@@ -57,7 +57,7 @@ export const useApp = create<AppStore>((set, get) => ({
       });
       on(events.PLUGINS_CHANGED, () => get().refreshCards());
     }
-    return void b;
+    return b;
   },
 
   update: async (section, patch) => {

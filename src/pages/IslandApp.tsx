@@ -12,12 +12,14 @@ import { useSys } from "../stores/sysmon";
 import { useTimers } from "../stores/timers";
 import type { Activity, GameModeState, MediaSession, NotificationPayload, PrivacyState, SysSnapshot, ThemeRow, Timer, OsdPayload } from "../types";
 import "../styles/island.css";
-import { greetingText, playVoice } from "../utils/voice";
+import { useGreetings } from "../hooks/useGreetings";
+import { playVoice } from "../utils/voice";
 
 export default function IslandApp() {
   const ready = useApp((s) => s.ready);
   const animations = useApp((s) => s.settings?.appearance.animations);
   useTheme("island");
+  useGreetings();
 
   useEffect(() => {
     const unsubs: Promise<() => void>[] = [];
@@ -50,15 +52,6 @@ export default function IslandApp() {
         osdTimer = window.setTimeout(() => useIsland.getState().setOsd(null), 1600);
       }),
     );
-    let greetTimer: number | undefined;
-    unsubs.push(
-      on<string>("island://greet", (reason) => {
-        if (useApp.getState().settings?.appearance.greeting === false) return;
-        window.clearTimeout(greetTimer);
-        useIsland.getState().setGreeting(greetingText(reason));
-        greetTimer = window.setTimeout(() => useIsland.getState().setGreeting(null), 3600);
-      }),
-    );
     ipc.privacyState().then((p) => useIsland.getState().setPrivacy(p)).catch(() => {});
     ipc.islandAttached().then((a) => useIsland.getState().setAttached(a)).catch(() => {});
     unsubs.push(
@@ -75,9 +68,8 @@ export default function IslandApp() {
     useApp
       .getState()
       .init()
-      .then(async () => {
+      .then((b) => {
         const app = useApp.getState();
-        const b = await ipc.bootstrap();
         island.setNotification(b.notification);
         island.setActivities(b.activities);
         island.setGameMode(b.gameMode);
@@ -102,6 +94,8 @@ export default function IslandApp() {
       });
 
     return () => {
+      window.clearTimeout(previewTimer);
+      window.clearTimeout(osdTimer);
       unsubs.forEach((p) => p.then((u) => u()));
     };
   }, []);

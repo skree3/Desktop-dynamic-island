@@ -577,13 +577,18 @@ pub async fn lyrics_get(
 #[tauri::command]
 pub async fn update_check(state: State<'_, Shared>) -> AppResult<crate::modules::updater::UpdateInfo> {
     let st = state.inner().clone();
-    blocking(move || st.updater.check_blocking()).await
+    blocking(move || st.updater.check_blocking(&st)).await
 }
 
 /// Результат последней проверки (фоновой или ручной), без нового запроса.
 #[tauri::command]
 pub async fn update_last(state: State<'_, Shared>) -> AppResult<Option<crate::modules::updater::UpdateInfo>> {
     Ok(state.updater.last())
+}
+
+#[tauri::command]
+pub async fn update_progress(state: State<'_, Shared>) -> AppResult<Option<crate::modules::updater::UpdateProgress>> {
+    Ok(state.updater.progress())
 }
 
 #[tauri::command]

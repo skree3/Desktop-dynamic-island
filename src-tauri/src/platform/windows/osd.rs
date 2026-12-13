@@ -97,11 +97,18 @@ pub fn start_brightness(tx: Sender<u32>) {
     use windows::Win32::System::Power::{PowerSettingRegisterNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS};
     use windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_CALLBACK;
     stop_brightness();
-    // Параметры подписки должны жить, пока она действует, — держим их всю жизнь процесса.
-    let params: &'static mut DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS = Box::leak(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { Callback: Some(brightness_cb), Context: std::ptr::null_mut() }));
+    // У Windows остаётся указатель на параметры подписки. Callback и пустой
+    // Context неизменны, поэтому при повторном включении используем тот же адрес.
+    static PARAMS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let params = *PARAMS.get_or_init(|| {
+        Box::into_raw(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+            Callback: Some(brightness_cb),
+            Context: std::ptr::null_mut(),
+        })) as usize
+    });
     let mut handle: *mut core::ffi::c_void = std::ptr::null_mut();
     let rc = unsafe {
-        PowerSettingRegisterNotification(&GUID_BRIGHTNESS, DEVICE_NOTIFY_CALLBACK, windows::Win32::Foundation::HANDLE(params as *mut _ as *mut _), &mut handle)
+        PowerSettingRegisterNotification(&GUID_BRIGHTNESS, DEVICE_NOTIFY_CALLBACK, windows::Win32::Foundation::HANDLE(params as *mut _), &mut handle)
     };
     if rc.0 == 0 && !handle.is_null() {
         *BRIGHTNESS.lock().unwrap_or_else(|p| p.into_inner()) = Some((tx, handle as usize));
@@ -112,7 +119,9 @@ pub fn start_brightness(tx: Sender<u32>) {
 
 pub fn stop_brightness() {
     use windows::Win32::System::Power::{PowerSettingUnregisterNotification, HPOWERNOTIFY};
-    if let Some((_, h)) = BRIGHTNESS.lock().unwrap_or_else(|p| p.into_inner()).take() {
+    // Не держим mutex во время отписки: Windows может ждать завершения callback.
+    let previous = BRIGHTNESS.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some((_, h)) = previous {
         unsafe {
             let _ = PowerSettingUnregisterNotification(HPOWERNOTIFY(h as _));
         }
